@@ -10,7 +10,7 @@ mod helper;
 mod lang;
 mod thermal;
 
-use helper::{load_text_to_speech, load_voice_style, load_and_mix_voice_styles, TextToSpeech};
+use helper::{load_text_to_speech, load_voice_style, load_and_mix_voice_styles, Acceleration, TextToSpeech};
 use thermal::{UnifiedThermalManager, SocClass};
 
 struct SupertonicEngine {
@@ -55,6 +55,8 @@ pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_init(
     _lib_path: JString, // Kept for signature compatibility
     ort_threads: jint,
     xnn_threads: jint,
+    accelerator: JString,
+    qnn_backend_path: JString,
 ) -> jlong {
     android_logger::init_once(
         Config::default().with_max_level(LevelFilter::Info),
@@ -67,18 +69,40 @@ pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_init(
             return 0;
         }
     };
+    let accelerator: String = match env.get_string(&accelerator) {
+        Ok(s) => s.into(),
+        Err(_) => "auto".to_string(),
+    };
+    let qnn_backend_path: String = match env.get_string(&qnn_backend_path) {
+        Ok(s) => s.into(),
+        Err(_) => String::new(),
+    };
+    let qnn_backend_path = sanitize_path(&qnn_backend_path);
+    let qnn_backend_path = if qnn_backend_path.is_empty() { None } else { Some(qnn_backend_path) };
+    let acceleration = match accelerator.as_str() {
+        "qnn_htp" => match qnn_backend_path.clone() {
+            Some(backend_path) => Acceleration::QualcommHtp { backend_path },
+            None => {
+                log::warn!("qnn_htp requested without a backend path; falling back to auto acceleration");
+                Acceleration::Auto { qnn_backend_path: None }
+            }
+        },
+        "xnnpack" => Acceleration::Xnnpack,
+        "cpu" => Acceleration::Cpu,
+        _ => Acceleration::Auto { qnn_backend_path },
+    };
     
     // VULN-004 fix: Redact path in logs
     let model_name = Path::new(&model_path).file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "unknown".to_string());
-    log::info!("Initializing Supertonic Engine (ORT: {}, XNN: {}) with model: {}", ort_threads, xnn_threads, model_name);
+    log::info!("Initializing Supertonic Engine (ORT: {}, XNN: {}, accelerator: {:?}) with model: {}", ort_threads, xnn_threads, acceleration, model_name);
 
     if !ort::init().with_name("supertonic-tts").commit() {
         log::warn!("ORT environment already initialized");
     }
 
-    let tts = match load_text_to_speech(&model_path, false, true, ort_threads as usize, xnn_threads as usize) {
+    let tts = match load_text_to_speech(&model_path, false, acceleration, ort_threads as usize, xnn_threads as usize) {
         Ok(t) => t,
         Err(e) => {
             log::error!("Failed to load TTS: {:?}", e);

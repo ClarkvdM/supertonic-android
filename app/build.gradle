@@ -16,7 +16,7 @@ cargo {
     libname = "supertonic_tts"
     targets = ["arm64", "arm", "x86", "x86_64"]
     profile = "release"
-    pythonCommand = "python"
+    pythonCommand = "python3"
 
     // F-Droid Fix: Robustly find rustc/cargo
     def home = System.getenv("HOME")
@@ -155,7 +155,11 @@ android {
 }
 
 afterEvaluate {
-    android.sourceSets.main.jniLibs.setSrcDirs(["src/main/jniLibs", layout.buildDirectory.dir("finalJniLibs").get().asFile.absolutePath])
+    android.sourceSets.main.jniLibs.setSrcDirs([
+            "src/main/jniLibs",
+            "src/qnn/jniLibs",
+            layout.buildDirectory.dir("finalJniLibs").get().asFile.absolutePath
+    ])
 }
 
 kotlin {

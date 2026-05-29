@@ -408,12 +408,10 @@ pub fn sanitize_filename(text: &str, max_len: usize) -> String {
 // ============================================================================ 
 
 use ort::{
+    ep::{qnn::PerformanceMode, CPU, QNN, XNNPACK},
     session::{builder::GraphOptimizationLevel, Session},
     value::Value,
 };
-
-#[cfg(feature = "xnnpack")]
-use ort::execution_providers::{CPUExecutionProvider, XNNPACKExecutionProvider};
 
 pub struct Style {
     pub ttl: Array3<f32>,
@@ -718,10 +716,17 @@ pub fn load_and_mix_voice_styles(path1: &str, path2: &str, alpha: f32) -> Result
     Ok(Style { ttl, dp })
 }
 
-/// Create an ONNX session with the specified execution providers
-fn create_session(model_path: &str, use_xnnpack: bool, ort_threads: usize, _xnn_threads: usize) -> Result<Session> {
+#[derive(Clone, Debug)]
+pub enum Acceleration {
+    Auto { qnn_backend_path: Option<String> },
+    QualcommHtp { backend_path: String },
+    Xnnpack,
+    Cpu,
+}
+
+fn base_session_builder(ort_threads: usize) -> Result<ort::session::builder::SessionBuilder> {
     #[allow(unused_mut)]
-    let mut builder = Session::builder()?
+    let builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         // OPTIMIZATION: Disable spinning to save battery and reduce heat on Android.
         // This ensures that when one thread pool is idle (e.g., ORT pool while XNNPACK is working),
@@ -729,41 +734,98 @@ fn create_session(model_path: &str, use_xnnpack: bool, ort_threads: usize, _xnn_
         .with_config_entry("session.intra_op.allow_spinning", "0")?
         .with_config_entry("session.inter_op.allow_spinning", "0")?
         .with_intra_threads(ort_threads)?;
+    Ok(builder)
+}
 
-    if use_xnnpack {
-        #[cfg(feature = "xnnpack")]
-        {
-            if let Some(xnn_threads_nz) = std::num::NonZeroUsize::new(_xnn_threads) {
-                builder = builder.with_execution_providers([
-                    XNNPACKExecutionProvider::default()
-                        .with_intra_op_num_threads(xnn_threads_nz)
-                        .build(),
-                    CPUExecutionProvider::default().build(),
-                ])?;
-            } else {
-                builder = builder.with_execution_providers([
-                    XNNPACKExecutionProvider::default()
-                        .with_intra_op_num_threads(std::num::NonZeroUsize::MIN)
-                        .build(),
-                    CPUExecutionProvider::default().build(),
-                ])?;
+fn create_xnnpack_session(model_path: &str, ort_threads: usize, xnn_threads: usize) -> Result<Session> {
+    let mut builder = base_session_builder(ort_threads)?;
+
+    let xnn_threads_nz = std::num::NonZeroUsize::new(xnn_threads)
+        .unwrap_or(std::num::NonZeroUsize::MIN);
+    builder = builder.with_execution_providers([
+        XNNPACK::default()
+            .with_intra_op_num_threads(xnn_threads_nz)
+            .build(),
+        CPU::default().build(),
+    ])?;
+
+    builder.commit_from_file(model_path).context(format!("Failed to load model with XNNPACK: {}", model_path))
+}
+
+fn create_cpu_session(model_path: &str, ort_threads: usize) -> Result<Session> {
+    base_session_builder(ort_threads)?
+        .commit_from_file(model_path)
+        .context(format!("Failed to load model with CPU: {}", model_path))
+}
+
+fn create_qnn_htp_session(model_path: &str, backend_path: &str, ort_threads: usize) -> Result<Session> {
+    let builder = base_session_builder(ort_threads)?
+        .with_execution_providers([
+            QNN::default()
+                .with_backend_path(backend_path)
+                .with_performance_mode(PerformanceMode::Burst)
+                .with_htp_fp16_precision(true)
+                .build(),
+            CPU::default().build(),
+        ])?;
+
+    builder.commit_from_file(model_path).context(format!("Failed to load model with QNN HTP: {}", model_path))
+}
+
+/// Create an ONNX session with Qualcomm HTP acceleration when available, otherwise fall back safely.
+fn create_session(model_path: &str, acceleration: &Acceleration, ort_threads: usize, xnn_threads: usize) -> Result<Session> {
+    match acceleration {
+        Acceleration::QualcommHtp { backend_path } => {
+            match create_qnn_htp_session(model_path, backend_path, ort_threads) {
+                Ok(session) => Ok(session),
+                Err(err) => {
+                    log::warn!("QNN HTP session failed for {}: {:?}; falling back to XNNPACK/CPU", model_path, err);
+                    create_xnnpack_session(model_path, ort_threads, xnn_threads)
+                        .or_else(|_| create_cpu_session(model_path, ort_threads))
+                }
             }
         }
+        Acceleration::Auto { qnn_backend_path } => {
+            if let Some(backend_path) = qnn_backend_path {
+                if Path::new(backend_path).exists() {
+                    match create_qnn_htp_session(model_path, backend_path, ort_threads) {
+                        Ok(session) => return Ok(session),
+                        Err(err) => {
+                            log::warn!("QNN HTP auto-detection found {} but session failed for {}: {:?}; falling back to XNNPACK/CPU", backend_path, model_path, err);
+                        }
+                    }
+                } else {
+                    log::info!("QNN HTP backend not found at {}; using XNNPACK/CPU", backend_path);
+                }
+            }
+            create_xnnpack_session(model_path, ort_threads, xnn_threads)
+                .or_else(|_| create_cpu_session(model_path, ort_threads))
+        }
+        Acceleration::Xnnpack => create_xnnpack_session(model_path, ort_threads, xnn_threads)
+            .or_else(|_| create_cpu_session(model_path, ort_threads)),
+        Acceleration::Cpu => create_cpu_session(model_path, ort_threads),
     }
-
-    builder.commit_from_file(model_path).context(format!("Failed to load model: {}", model_path))
 }
 
 /// Load TTS components
-pub fn load_text_to_speech(onnx_dir: &str, use_gpu: bool, use_xnnpack: bool, ort_threads: usize, xnn_threads: usize) -> Result<TextToSpeech> {
+pub fn load_text_to_speech(onnx_dir: &str, use_gpu: bool, acceleration: Acceleration, ort_threads: usize, xnn_threads: usize) -> Result<TextToSpeech> {
     if use_gpu {
         anyhow::bail!("GPU mode is not supported yet");
     }
     
-    if use_xnnpack {
-        log::info!("Using XNNPACK ({}) with ORT ({}) threads", xnn_threads, ort_threads);
-    } else {
-        log::info!("Using CPU for inference with {} threads", ort_threads);
+    match &acceleration {
+        Acceleration::QualcommHtp { backend_path } => {
+            log::info!("Using Qualcomm QNN HTP via {} with ORT ({}) threads", backend_path, ort_threads);
+        }
+        Acceleration::Auto { qnn_backend_path } => {
+            log::info!("Using auto acceleration (QNN HTP candidate: {:?}, XNNPACK fallback: {}, ORT threads: {})", qnn_backend_path, xnn_threads, ort_threads);
+        }
+        Acceleration::Xnnpack => {
+            log::info!("Using XNNPACK ({}) with ORT ({}) threads", xnn_threads, ort_threads);
+        }
+        Acceleration::Cpu => {
+            log::info!("Using CPU for inference with {} threads", ort_threads);
+        }
     }
 
     let cfgs = load_cfgs(onnx_dir)?;
@@ -773,10 +835,10 @@ pub fn load_text_to_speech(onnx_dir: &str, use_gpu: bool, use_xnnpack: bool, ort
     let vector_est_path = format!("{}/vector_estimator.onnx", onnx_dir);
     let vocoder_path = format!("{}/vocoder.onnx", onnx_dir);
 
-    let dp_ort = create_session(&dp_path, use_xnnpack, ort_threads, xnn_threads)?;
-    let text_enc_ort = create_session(&text_enc_path, use_xnnpack, ort_threads, xnn_threads)?;
-    let vector_est_ort = create_session(&vector_est_path, use_xnnpack, ort_threads, xnn_threads)?;
-    let vocoder_ort = create_session(&vocoder_path, use_xnnpack, ort_threads, xnn_threads)?;
+    let dp_ort = create_session(&dp_path, &acceleration, ort_threads, xnn_threads)?;
+    let text_enc_ort = create_session(&text_enc_path, &acceleration, ort_threads, xnn_threads)?;
+    let vector_est_ort = create_session(&vector_est_path, &acceleration, ort_threads, xnn_threads)?;
+    let vocoder_ort = create_session(&vocoder_path, &acceleration, ort_threads, xnn_threads)?;
 
     let unicode_indexer_path = format!("{}/unicode_indexer.json", onnx_dir);
     let text_processor = UnicodeProcessor::new(&unicode_indexer_path)?;
@@ -970,4 +1032,3 @@ mod tests {
         assert_eq!(sentences[2].trim(), "राष्ट्रपति शेख मोहम्मद बिन जायद से मुलाकात की।");
     }
 }
-

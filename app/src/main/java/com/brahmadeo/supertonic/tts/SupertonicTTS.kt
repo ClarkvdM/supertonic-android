@@ -1,6 +1,7 @@
 package com.brahmadeo.supertonic.tts
 
 import android.util.Log
+import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import java.util.regex.Pattern
 
@@ -25,7 +26,7 @@ object SupertonicTTS {
         }
     }
 
-    private external fun init(modelPath: String, libPath: String, ortThreads: Int, xnnThreads: Int): Long
+    private external fun init(modelPath: String, libPath: String, ortThreads: Int, xnnThreads: Int, accelerator: String, qnnBackendPath: String): Long
     private external fun synthesize(ptr: Long, text: String, lang: String, stylePath: String, speed: Float, bufferSeconds: Float, steps: Int, gain: Float): ByteArray
     private external fun getSocClass(ptr: Long): Int
     private external fun getSampleRate(ptr: Long): Int
@@ -40,7 +41,14 @@ object SupertonicTTS {
     }
 
     @Synchronized
-    fun initialize(modelPath: String, libPath: String, ortThreads: Int = 4, xnnThreads: Int = 1): Boolean {
+    fun initialize(
+        modelPath: String,
+        libPath: String,
+        ortThreads: Int = 4,
+        xnnThreads: Int = 1,
+        accelerator: String = "auto",
+        qnnBackendPath: String = defaultQnnBackendPath(libPath),
+    ): Boolean {
         if (nativePtr != 0L) {
             // Health check: Can we still talk to the engine?
             if (getSocClass(nativePtr) != -1) {
@@ -57,16 +65,21 @@ object SupertonicTTS {
             }
         }
         
-        nativePtr = init(modelPath, libPath, ortThreads, xnnThreads)
+        nativePtr = init(modelPath, libPath, ortThreads, xnnThreads, accelerator, qnnBackendPath)
         val success = nativePtr != 0L
         if (success) {
             currentModelPath = modelPath
-            Log.i("SupertonicTTS", "Engine initialized successfully (ORT: $ortThreads, XNN: $xnnThreads) with model: $modelPath")
+            Log.i("SupertonicTTS", "Engine initialized successfully (ORT: $ortThreads, XNN: $xnnThreads, accelerator: $accelerator, QNN: $qnnBackendPath) with model: $modelPath")
         } else {
             currentModelPath = null
             Log.e("SupertonicTTS", "Engine initialization FAILED")
         }
         return success
+    }
+
+    private fun defaultQnnBackendPath(libPath: String): String {
+        val nativeLibDir = File(libPath).parentFile ?: return ""
+        return File(nativeLibDir, "libQnnHtp.so").absolutePath
     }
 
     private var listeners = java.util.concurrent.CopyOnWriteArrayList<ProgressListener>()
@@ -333,4 +346,3 @@ object SupertonicTTS {
         return chunked.joinToString("\u001E")
     }
 }
-
